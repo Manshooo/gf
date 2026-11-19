@@ -1,0 +1,68 @@
+name: Build release archives
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.97.1'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
+      - name: Test and package for Linux x64
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo "+$RUST_TOOLCHAIN" test --locked --target x86_64-unknown-linux-musl
+          cargo "+$RUST_TOOLCHAIN" build --locked --release --bins --target x86_64-unknown-linux-musl
+          bin_dir=target/x86_64-unknown-linux-musl/release
+          "$bin_dir/gf" --version
+          "$bin_dir/gf-mcp" --version
+          tar -czf gf-linux-x86_64.tar.gz -C "$bin_dir" gf gf-mcp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gf-linux-x86_64
+          path: gf-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+      - name: Test and package for Windows x64
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo "+$env:RUST_TOOLCHAIN" test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_TOOLCHAIN" build --locked --release --bins --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gfBin = 'target/x86_64-pc-windows-msvc/release'
+          & "$gfBin/gf.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$gfBin/gf-mcp.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -LiteralPath "$gfBin/gf.exe", "$gfBin/gf-mcp.exe" -DestinationPath gf-windows-x86_64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gf-windows-x86_64
+          path: gf-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0

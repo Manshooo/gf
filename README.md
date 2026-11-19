@@ -2,9 +2,50 @@
 
 CLI `gf` и локальный MCP-сервер `gf-mcp` для работы с запросами на слияние в GitFlic Cloud. Оба написаны на Rust и используют Git из `PATH`.
 
+## Установка
+
+Готовые архивы для Windows x64 и Linux x64 содержат `gf` и `gf-mcp`. На компьютере нужен Git в `PATH`. [Скачать последнюю версию](https://github.com/Manshooo/gf/releases/latest).
+
+### Windows x64 · PowerShell
+
+```powershell
+$gfInstall = Join-Path $env:LOCALAPPDATA 'gf'
+$gfArchive = Join-Path ([IO.Path]::GetTempPath()) 'gf-windows-x86_64.zip'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Manshooo/gf/releases/latest/download/gf-windows-x86_64.zip' -OutFile $gfArchive
+Expand-Archive -LiteralPath $gfArchive -DestinationPath $gfInstall -Force
+& (Join-Path $gfInstall 'gf.exe') --version
+```
+
+Чтобы вызывать `gf` по имени, добавьте `%LOCALAPPDATA%\gf` в пользовательский `PATH` и откройте новый терминал.
+
+### Linux x64 · Bash
+
+```bash
+(
+  set -e
+  mkdir -p "$HOME/.local/bin"
+  gf_archive="$(mktemp)"
+  trap 'rm -f -- "$gf_archive"' EXIT
+  curl -fsSL 'https://github.com/Manshooo/gf/releases/latest/download/gf-linux-x86_64.tar.gz' -o "$gf_archive"
+  tar -xzf "$gf_archive" -C "$HOME/.local/bin"
+  "$HOME/.local/bin/gf" --version
+)
+```
+
+Чтобы вызывать `gf` по имени, добавьте `$HOME/.local/bin` в `PATH`, если каталог ещё не входит в него.
+
+### Из исходников
+
+Если уже установлены Rust и нативный C-компилятор, Cargo скачает, соберёт и установит оба бинарника.
+
+```sh
+cargo install --locked --git https://github.com/Manshooo/gf.git
+```
+
+
 ## Использование
 
-Утилита читает существующий `~/.config/gitflic/api-header`. В файле должна быть одна строка формата `Authorization: token <токен>`. На Windows `~` соответствует домашнему каталогу пользователя (`%USERPROFILE%`). Заголовок отправляется только на `https://api.gitflic.ru`. HTTP-перенаправления отключены.
+Создайте [API-токен в настройках GitFlic](https://docs.gitflic.ru/latest/profile/api_token/). CLI и сервер читают `~/.config/gitflic/api-header`. В файле должна быть одна строка формата `Authorization: token <токен>`. На Windows `~` соответствует домашнему каталогу пользователя (`%USERPROFILE%`). Заголовок отправляется только на `https://api.gitflic.ru`. HTTP-перенаправления отключены.
 
 Запускайте команды из рабочей копии. Проект определяется по `origin` в формате `git@gitflic.ru:owner/project.git`, `ssh://git@gitflic.ru/owner/project.git` или `https://gitflic.ru/project/owner/project.git`.
 
@@ -26,20 +67,63 @@ gf mr create --base release --title "Исправить фильтр"
 
 ## MCP-сервер
 
-Добавьте сервер в конфигурацию MCP-клиента. Путь в `--repo` указывает на рабочую копию GitFlic, с которой будет работать сервер.
+Сервер работает через `stdio` и использует тот же файл авторизации, что и CLI. Откройте терминал в рабочей копии GitFlic, с которой должен работать сервер, и задайте пути для своей платформы.
+
+**Windows · PowerShell**
+
+```powershell
+$gfMcp = Join-Path $env:LOCALAPPDATA 'gf\gf-mcp.exe'
+$gfRepo = (Get-Location).Path
+```
+
+**Linux · Bash**
+
+```bash
+gfMcp="$HOME/.local/bin/gf-mcp"
+gfRepo="$(pwd -P)"
+```
+
+После установки из исходников подставьте в `gfMcp` абсолютный путь к бинарнику, установленному Cargo.
+
+### Codex
+
+Выполните в том же терминале. После настройки откройте новый сеанс Codex.
+
+```sh
+codex mcp add gitflic -- "$gfMcp" --repo "$gfRepo"
+codex mcp get gitflic
+```
+
+[Документация Codex по MCP](https://developers.openai.com/codex/mcp).
+
+### Claude Code
+
+Параметр `--scope local` подключает сервер для текущего проекта. Внутри Claude Code статус подключения доступен через `/mcp`.
+
+```sh
+claude mcp add --transport stdio --scope local gitflic -- "$gfMcp" --repo "$gfRepo"
+claude mcp get gitflic
+```
+
+[Документация Claude Code по MCP](https://code.claude.com/docs/en/mcp#option-3-add-a-local-stdio-server).
+
+### Claude Desktop · Windows
+
+Откройте **Settings → Developer → Edit Config**. Добавьте запись `gitflic` в `mcpServers`, подставьте абсолютные пути и полностью перезапустите Claude Desktop.
 
 ```json
 {
   "mcpServers": {
     "gitflic": {
-      "command": "/absolute/path/to/gf-mcp",
-      "args": ["--repo", "/absolute/path/to/my-repository"]
+      "command": "C:/Users/USER/AppData/Local/gf/gf-mcp.exe",
+      "args": ["--repo", "C:/path/to/gitflic-repository"]
     }
   }
 }
 ```
 
-На Windows укажите абсолютный путь к `gf-mcp.exe`. На Linux используйте `gf-mcp`. Сервер общается с клиентом через `stdio` и читает тот же файл авторизации, что и CLI.
+[Настройка локальных серверов в Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
+
 
 | Инструмент | Аргументы |
 | --- | --- |
@@ -48,7 +132,7 @@ gf mr create --base release --title "Исправить фильтр"
 | `mr_view` | `number` |
 | `mr_create` | `title`, опционально `body` и `base` |
 
-По умолчанию доступны первые три инструмента. Чтобы разрешить создание MR, добавьте `--allow-write` в `args`. `mr_create` использует опубликованный коммит текущей ветки и возвращает ссылку на созданный или существующий открытый MR.
+По умолчанию доступны первые три инструмента. Чтобы разрешить создание MR, добавьте `--allow-write` в конец команды регистрации или массива `args`. `mr_create` использует опубликованный коммит текущей ветки и возвращает ссылку на созданный или существующий открытый MR.
 
 ## Сборка
 
