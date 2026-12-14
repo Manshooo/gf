@@ -1,6 +1,6 @@
 [package]
 name = "gf"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "GitFlic Cloud CLI and MCP server for merge requests"
 default-run = "gf"
