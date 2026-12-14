@@ -1,5 +1,6 @@
 use crate::{
     api::{Api, Reference},
+    ci::{self, ChecksArgs, LogsArgs},
     git::Repo,
     merge_request::{CreatePlan, State, plan_creation, reference_id},
     project::ProjectRef,
@@ -49,6 +50,10 @@ enum MrCommand {
     },
     /// Show a merge request by its project-local number
     View { number: NonZeroU64 },
+    /// Show the merge request pipeline and job statuses for the current source commit
+    Checks(ChecksArgs),
+    /// Read or search a bounded excerpt of a CI job trace
+    Logs(LogsArgs),
     /// Create a merge request from the current published branch
     Create(CreateArgs),
 }
@@ -79,27 +84,24 @@ pub fn main() -> ExitCode {
 
 fn execute(cli: Cli) -> Result<()> {
     let repo = Repo(env::current_dir().context("Unable to determine the current directory.")?);
-    let project = repo.project()?;
     let api = Api::from_user_config()?;
-    run(cli.command, &repo, &project, &api, &mut io::stdout().lock())
+    run(cli.command, &repo, &api, &mut io::stdout().lock())
 }
 
-fn run(
-    command: Command,
-    repo: &Repo,
-    project: &ProjectRef,
-    api: &Api,
-    out: &mut impl Write,
-) -> Result<()> {
+fn run(command: Command, repo: &Repo, api: &Api, out: &mut impl Write) -> Result<()> {
     match command {
+        Command::Mr(MrCommand::Checks(args)) => print_checks(ci::checks(repo, api, args)?, out)?,
+        Command::Mr(MrCommand::Logs(args)) => print_logs(ci::logs(repo, api, args)?, out)?,
         Command::Project(ProjectCommand::Check) => {
-            let details = api.project(project)?;
+            let project = repo.project()?;
+            let details = api.project(&project)?;
             writeln!(out, "API access OK for {}/{}", project.owner, project.alias)?;
             let default_branch = details.default_branch.as_deref().unwrap_or("(none)");
             writeln!(out, "Default branch\t{}", single_line(default_branch))?;
         }
         Command::Mr(MrCommand::List { state, limit }) => {
-            let requests = api.find_mrs(project, limit.get(), |mr| state.matches(mr))?;
+            let project = repo.project()?;
+            let requests = api.find_mrs(&project, limit.get(), |mr| state.matches(mr))?;
             if requests.is_empty() {
                 writeln!(out, "No matching merge requests.")?;
             }
@@ -116,7 +118,8 @@ fn run(
             }
         }
         Command::Mr(MrCommand::View { number }) => {
-            let mr = api.mr(project, number.get())?;
+            let project = repo.project()?;
+            let mr = api.mr(&project, number.get())?;
             writeln!(out, "!{} {}", mr.local_id, single_line(&mr.title))?;
             writeln!(out, "State\t{}", single_line(&mr.status.id))?;
             writeln!(
@@ -137,7 +140,69 @@ fn run(
             }
             writeln!(out, "\n{}", project.mr_url(mr.local_id))?;
         }
-        Command::Mr(MrCommand::Create(args)) => create(repo, project, api, args, out)?,
+        Command::Mr(MrCommand::Create(args)) => create(repo, &repo.project()?, api, args, out)?,
+    }
+    Ok(())
+}
+
+fn print_checks(checks: ci::Checks, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        "MR !{} {}\t{}",
+        checks.number,
+        single_line(&checks.state),
+        checks.url
+    )?;
+    writeln!(
+        out,
+        "Head\t{}\t{}",
+        single_line(&checks.head_sha),
+        single_line(&checks.source_branch)
+    )?;
+    let Some(pipeline) = checks.pipeline else {
+        writeln!(out, "No merge request pipeline for this commit.")?;
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "Pipeline #{} {}\t{}",
+        pipeline.number,
+        single_line(&pipeline.status),
+        pipeline.url
+    )?;
+    for job in pipeline.jobs {
+        let previous_attempt = if job.latest_attempt {
+            ""
+        } else {
+            " (previous attempt)"
+        };
+        writeln!(
+            out,
+            "#{}\t{}\t{}{previous_attempt}\t{}",
+            job.number,
+            single_line(&job.status),
+            single_line(&job.name),
+            job.url
+        )?;
+    }
+    Ok(())
+}
+
+fn print_logs(log: ci::JobLog, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        "Job #{}\t{}\nShowing {} of {} lines.",
+        log.number,
+        log.url,
+        log.lines.len(),
+        log.total_lines
+    )?;
+    for line in log.lines {
+        let suffix = if line.truncated { " …" } else { "" };
+        writeln!(out, "{}\t{}{suffix}", line.number, line.text)?;
+    }
+    if let Some(line) = log.next_line {
+        writeln!(out, "Output limit reached. Continue from line {line}.")?;
     }
     Ok(())
 }

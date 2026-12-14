@@ -288,6 +288,249 @@ fn reports_permission_errors_and_does_not_follow_redirects() {
     }
 }
 
+#[test]
+fn checks_resolve_another_project_and_match_only_the_current_mr_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    with_server(
+        |server| {
+            let project = "/project/other/docs";
+            let mut request = mr(53, "OPENED", PROJECT_ID);
+            request["sourceBranch"]["hash"] = json!("head");
+            respond(
+                receive(&server, Method::Get, &format!("{project}/merge-request/53")),
+                200,
+                request,
+            );
+            let query = format!("{project}/cicd/pipeline?branch=feature%2Fa%2Bb");
+            respond(
+                receive(&server, Method::Get, &format!("{query}&page=0&size=50")),
+                200,
+                page(
+                    "restPipelineModelList",
+                    0,
+                    2,
+                    vec![
+                        pipeline(75, "head", "PUSH"),
+                        pipeline(74, "older", "MERGE_REQUEST_EVENT"),
+                    ],
+                ),
+            );
+            respond(
+                receive(&server, Method::Get, &format!("{query}&page=1&size=50")),
+                200,
+                page(
+                    "restPipelineModelList",
+                    1,
+                    2,
+                    vec![pipeline(73, "head", "MERGE_REQUEST_EVENT")],
+                ),
+            );
+            respond(
+                receive(
+                    &server,
+                    Method::Get,
+                    &format!("{project}/cicd/pipeline/73/jobs?page=0&size=50"),
+                ),
+                200,
+                page(
+                    "restPipelineJobModelList",
+                    0,
+                    1,
+                    vec![
+                        json!({"localId": 474, "stageName": "test", "name": "mermaid", "status": "SUCCESS"}),
+                        json!({"localId": 467, "stageName": "test", "name": "mermaid", "status": "FAILED"}),
+                        json!({"localId": 471, "stageName": "test", "name": "decision-dates", "status": "FAILED"}),
+                    ],
+                ),
+            );
+        },
+        |api| {
+            let output = invoke(
+                &temp,
+                api,
+                &[
+                    "mr",
+                    "checks",
+                    "https://gitflic.ru/project/other/docs/merge-request/53",
+                ],
+            )
+            .unwrap();
+            assert!(output.contains("MR !53 OPENED"));
+            assert!(output.contains("Pipeline #73 FAILED"));
+            assert!(output.contains(
+                "#474\tSUCCESS\tmermaid\thttps://gitflic.ru/project/other/docs/ci-cd/job/474"
+            ));
+            assert!(output.contains("#471\tFAILED\tdecision-dates"));
+            assert!(!output.contains("#467"));
+        },
+    );
+}
+
+#[test]
+fn checks_require_a_pipeline_number_when_candidates_are_ambiguous() {
+    let temp = repository();
+    with_server(
+        |server| {
+            for _ in 0..2 {
+                let mut request = mr(53, "OPENED", PROJECT_ID);
+                request["sourceBranch"]["hash"] = json!("head");
+                respond(
+                    receive(&server, Method::Get, &format!("{PROJECT}/merge-request/53")),
+                    200,
+                    request,
+                );
+                respond(
+                    receive(
+                        &server,
+                        Method::Get,
+                        &format!("{PROJECT}/cicd/pipeline?branch=feature%2Fa%2Bb&page=0&size=50"),
+                    ),
+                    200,
+                    page(
+                        "restPipelineModelList",
+                        0,
+                        1,
+                        vec![
+                            pipeline(74, "head", "MERGE_REQUEST_EVENT"),
+                            pipeline(73, "head", "MERGE_REQUEST_EVENT"),
+                        ],
+                    ),
+                );
+            }
+            respond(
+                receive(
+                    &server,
+                    Method::Get,
+                    &format!("{PROJECT}/cicd/pipeline/73/jobs?page=0&size=50"),
+                ),
+                200,
+                page(
+                    "restPipelineJobModelList",
+                    0,
+                    1,
+                    vec![
+                        json!({"localId": 467, "name": "mermaid", "status": "FAILED"}),
+                        json!({"localId": 474, "name": "mermaid", "status": "SUCCESS"}),
+                    ],
+                ),
+            );
+        },
+        |api| {
+            let error = invoke(&temp, api, &["mr", "checks", "53"])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("#74 and #73"));
+            let output = invoke(
+                &temp,
+                api,
+                &["mr", "checks", "53", "--pipeline", "73", "--all-attempts"],
+            )
+            .unwrap();
+            assert!(output.contains("Pipeline #73 FAILED"));
+            assert!(output.contains("#467\tFAILED\tmermaid (previous attempt)"));
+            assert!(output.contains("#474\tSUCCESS\tmermaid\t"));
+        },
+    );
+}
+
+#[test]
+fn logs_select_ranges_and_search_context_without_duplicating_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let url = "https://gitflic.ru/project/team/demo/ci-cd/job/467/";
+    with_server(
+        |server| {
+            for _ in 0..3 {
+                serve_trace(
+                    &server,
+                    "setup\r\nprepare\r\n\u{1b}[31mERROR one\u{1b}[0m\r\nERROR two\r\nfinish\r\ncleanup\r\n",
+                );
+            }
+        },
+        |api| {
+            let tail = invoke(&temp, api, &["mr", "logs", url, "--limit", "2"]).unwrap();
+            assert!(tail.contains("5\tfinish\n6\tcleanup\n"));
+            assert!(!tail.contains("prepare"));
+
+            let range = invoke(
+                &temp,
+                api,
+                &["mr", "logs", url, "--lines", "3:5", "--limit", "2"],
+            )
+            .unwrap();
+            assert!(range.contains("3\tERROR one\n4\tERROR two\n"));
+            assert!(range.contains("Continue from line 5"));
+            assert!(!range.contains('\u{1b}'));
+
+            let search = invoke(
+                &temp,
+                api,
+                &[
+                    "mr",
+                    "logs",
+                    url,
+                    "--lines",
+                    "2:5",
+                    "--grep",
+                    "error",
+                    "--context",
+                    "1",
+                ],
+            )
+            .unwrap();
+            assert!(search.contains("2\tprepare\n3\tERROR one\n4\tERROR two\n5\tfinish\n"));
+            assert!(!search.contains("setup"));
+            assert!(!search.contains("cleanup"));
+        },
+    );
+}
+
+#[test]
+fn logs_keep_the_last_lines_within_the_output_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    with_server(
+        |server| serve_trace(&server, &("a".repeat(700) + "\n").repeat(60)),
+        |api| {
+            let url = "https://gitflic.ru/project/team/demo/ci-cd/job/467";
+            let output = invoke(&temp, api, &["mr", "logs", url]).unwrap();
+            assert!(output.contains("Showing 24 of 60 lines."));
+            assert!(output.contains("\n37\t"));
+            assert!(output.ends_with(&format!("\n60\t{} …\n", "a".repeat(500))));
+        },
+    );
+}
+
+fn pipeline(id: u64, commit: &str, source: &str) -> Value {
+    json!({"localId": id, "status": "FAILED", "commitId": commit, "source": source, "ref": SOURCE})
+}
+
+fn serve_trace(server: &Server, trace: &str) {
+    let job = format!("{PROJECT}/cicd/job/467");
+    respond(
+        receive(
+            server,
+            Method::Get,
+            &format!("{job}/artifacts?page=0&size=50"),
+        ),
+        200,
+        page(
+            "restPipelineJobArtifactModelList",
+            0,
+            1,
+            vec![
+                json!({"id": "archive-id", "fileType": "archive"}),
+                json!({"id": "trace-id", "fileType": "trace"}),
+            ],
+        ),
+    );
+    receive(
+        server,
+        Method::Get,
+        &format!("{job}/artifact/trace-id/download"),
+    )
+    .respond(Response::from_string(trace))
+    .unwrap();
+}
+
 fn with_server(serve: impl FnOnce(Server) + Send + 'static, client: impl FnOnce(&Api)) {
     let server = Server::http("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!("http://{}", server.server_addr())).unwrap();
@@ -409,8 +652,7 @@ fn git(path: &Path, arguments: &[&str]) {
 fn invoke(temp: &TempDir, api: &Api, arguments: &[&str]) -> Result<String> {
     let cli = Cli::try_parse_from(std::iter::once("gf").chain(arguments.iter().copied()))?;
     let repo = Repo(temp.path().to_owned());
-    let project = repo.project()?;
     let mut output = Vec::new();
-    run(cli.command, &repo, &project, api, &mut output)?;
+    run(cli.command, &repo, api, &mut output)?;
     Ok(String::from_utf8(output).unwrap())
 }

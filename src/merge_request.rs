@@ -95,8 +95,14 @@ pub fn plan_creation(
         State::Open.matches(mr)
             && reference_id(&mr.source_branch) == Some(source.as_str())
             && reference_id(&mr.target_branch) == Some(target.as_str())
-            && reference_id(&mr.source_project) == Some(details.id.as_str())
-            && reference_id(&mr.target_project) == Some(details.id.as_str())
+            && mr
+                .source_project
+                .as_ref()
+                .is_some_and(|source| source.id == details.id)
+            && mr
+                .target_project
+                .as_ref()
+                .is_some_and(|target| target.id == details.id)
     })?;
     if let Some(mr) = existing.first() {
         return Ok(CreatePlan::Existing(mr.local_id));

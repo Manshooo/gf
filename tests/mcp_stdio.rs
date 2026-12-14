@@ -16,7 +16,16 @@ fn stdio_discovers_read_tools_and_blocks_creation_by_default() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["mr_list", "mr_view", "project_check"]);
+    assert_eq!(
+        names,
+        [
+            "mr_checks",
+            "mr_job_log",
+            "mr_list",
+            "mr_view",
+            "project_check"
+        ]
+    );
     assert!(
         tools
             .iter()

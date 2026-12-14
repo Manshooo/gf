@@ -3,13 +3,20 @@ use percent_encoding::percent_decode_str;
 use std::str::FromStr;
 use url::Url;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectRef {
     pub owner: String,
     pub alias: String,
 }
 
 impl ProjectRef {
+    pub(crate) fn from_aliases(owner: &str, alias: &str) -> Result<Self> {
+        Ok(Self {
+            owner: decode_alias(owner)?,
+            alias: decode_alias(alias)?,
+        })
+    }
+
     pub fn path(&self, base: &Url) -> Url {
         let mut url = base.clone();
         url.path_segments_mut()
@@ -20,11 +27,36 @@ impl ProjectRef {
     }
 
     pub fn mr_url(&self, number: u64) -> Url {
+        self.resource_url(&["merge-request"], number)
+    }
+
+    pub(crate) fn resource_url(&self, path: &[&str], number: u64) -> Url {
         let mut url = self.path(&Url::parse("https://gitflic.ru").unwrap());
         url.path_segments_mut()
             .unwrap()
-            .extend(["merge-request", &number.to_string()]);
+            .extend(path)
+            .push(&number.to_string());
         url
+    }
+
+    pub(crate) fn parse_resource_url(input: &str, path: &[&str]) -> Result<(Self, u64)> {
+        let url = Url::parse(input).context("Expected a project-local number or a GitFlic URL.")?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some("gitflic.ru")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Expected an HTTPS URL on gitflic.ru."
+        );
+        let parts: Vec<_> = url.path().trim_end_matches('/').split('/').collect();
+        if let ["", "project", owner, alias, rest @ .., number] = parts.as_slice()
+            && *rest == *path
+            && let Ok(number) = number.parse::<std::num::NonZeroU64>()
+        {
+            return Ok((Self::from_aliases(owner, alias)?, number.get()));
+        }
+        bail!("Expected a GitFlic {} URL.", path.join("/"))
     }
 }
 
@@ -73,10 +105,7 @@ impl FromStr for ProjectRef {
             _ => bail!("Origin must identify a GitFlic Cloud project as owner/project."),
         };
         let alias = alias.strip_suffix(".git").unwrap_or(alias);
-        Ok(Self {
-            owner: decode_alias(owner)?,
-            alias: decode_alias(alias)?,
-        })
+        Self::from_aliases(owner, alias)
     }
 }
 

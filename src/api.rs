@@ -1,12 +1,13 @@
 use crate::project::ProjectRef;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fmt, fs, path::Path, time::Duration};
+use std::{fmt, fs, io::Read, path::Path, time::Duration};
 use ureq::{Agent, http::HeaderValue};
 use url::Url;
 
 const CLOUD: &str = "https://api.gitflic.ru";
 const PAGE_SIZE: usize = 50;
+const MAX_TRACE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct Api {
     base: Url,
@@ -78,6 +79,78 @@ impl Api {
         url.path_segments_mut().unwrap().push("list");
         let page_size = limit.clamp(30, PAGE_SIZE);
         self.find(url, "list merge requests", limit, page_size, matches)
+    }
+
+    pub(crate) fn find_pipelines(
+        &self,
+        project: &ProjectRef,
+        branch: &str,
+        limit: usize,
+        matches: impl FnMut(&Pipeline) -> bool,
+    ) -> Result<Vec<Pipeline>> {
+        let mut url = project.path(&self.base);
+        url.path_segments_mut()
+            .unwrap()
+            .extend(["cicd", "pipeline"]);
+        url.query_pairs_mut().append_pair("branch", branch);
+        self.find(url, "list CI pipelines", limit, PAGE_SIZE, matches)
+    }
+
+    pub(crate) fn pipeline_jobs(&self, project: &ProjectRef, id: u64) -> Result<Vec<Job>> {
+        let mut url = project.path(&self.base);
+        url.path_segments_mut()
+            .unwrap()
+            .extend(["cicd", "pipeline", &id.to_string(), "jobs"]);
+        self.find(url, "list CI jobs", usize::MAX, PAGE_SIZE, |_| true)
+    }
+
+    pub(crate) fn job_trace(&self, project: &ProjectRef, id: u64) -> Result<Vec<u8>> {
+        let mut url = project.path(&self.base);
+        url.path_segments_mut()
+            .unwrap()
+            .extend(["cicd", "job", &id.to_string()]);
+        let mut artifacts_url = url.clone();
+        artifacts_url.path_segments_mut().unwrap().push("artifacts");
+        let artifact = self
+            .find(artifacts_url, "list CI job artifacts", 1, PAGE_SIZE, |item: &Artifact| {
+                item.file_type == "trace"
+            })?
+            .pop()
+            .with_context(|| format!("GitFlic has no trace for job #{id}. It may not have started or the log may have expired."))?;
+        url.path_segments_mut()
+            .unwrap()
+            .extend(["artifact", &artifact.id, "download"]);
+        let response = successful_response(
+            self.agent
+                .get(url.as_str())
+                .header("Authorization", self.authorization.clone())
+                .call(),
+            "download CI job trace",
+        );
+        let response = match response {
+            Err(error)
+                if error
+                    .downcast_ref::<HttpStatus>()
+                    .is_some_and(|status| status.code == 404) =>
+            {
+                anyhow::bail!(
+                    "The trace for job #{id} is unavailable (GitFlic HTTP 404). GitFlic still lists the trace, but the file may have expired."
+                );
+            }
+            other => other?,
+        };
+        let mut trace = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take(MAX_TRACE_BYTES + 1)
+            .read_to_end(&mut trace)
+            .context("Unable to read the CI job trace.")?;
+        ensure!(
+            trace.len() as u64 <= MAX_TRACE_BYTES,
+            "The CI job trace exceeds the 32 MiB download limit."
+        );
+        Ok(trace)
     }
 
     pub fn published_head(&self, project: &ProjectRef, branch: &str) -> Result<Option<String>> {
@@ -230,11 +303,11 @@ impl fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
-fn decode<T: DeserializeOwned>(
+fn successful_response(
     response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     action: &str,
-) -> Result<T> {
-    let mut response = response.with_context(|| format!("Unable to {action} via GitFlic."))?;
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let response = response.with_context(|| format!("Unable to {action} via GitFlic."))?;
     let status = response.status();
     if !status.is_success() {
         return Err(HttpStatus {
@@ -243,7 +316,14 @@ fn decode<T: DeserializeOwned>(
         }
         .into());
     }
-    response
+    Ok(response)
+}
+
+fn decode<T: DeserializeOwned>(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    action: &str,
+) -> Result<T> {
+    successful_response(response, action)?
         .body_mut()
         .read_json()
         .map_err(|_| anyhow::anyhow!("GitFlic returned unexpected JSON while trying to {action}."))
@@ -265,7 +345,13 @@ struct Page<T> {
 
 #[derive(Deserialize)]
 struct Embedded<T> {
-    #[serde(rename = "mergeRequestModelList", alias = "branchList")]
+    #[serde(
+        rename = "mergeRequestModelList",
+        alias = "branchList",
+        alias = "restPipelineModelList",
+        alias = "restPipelineJobModelList",
+        alias = "restPipelineJobArtifactModelList"
+    )]
     entries: Vec<T>,
 }
 
@@ -296,6 +382,15 @@ pub struct Id<'a> {
 #[derive(Deserialize)]
 pub struct Reference {
     pub id: String,
+    pub hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReference {
+    pub id: String,
+    pub alias: Option<String>,
+    pub owner_alias: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -312,8 +407,8 @@ pub struct MergeRequest {
     pub status: Reference,
     pub source_branch: Option<Reference>,
     pub target_branch: Option<Reference>,
-    pub source_project: Option<Reference>,
-    pub target_project: Option<Reference>,
+    pub source_project: Option<ProjectReference>,
+    pub target_project: Option<ProjectReference>,
     pub created_by: Option<Author>,
 }
 
@@ -333,4 +428,31 @@ pub struct CreateMr<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct CreatedMr {
     pub local_id: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pipeline {
+    pub local_id: u64,
+    pub status: String,
+    pub commit_id: String,
+    pub source: String,
+    #[serde(rename = "ref")]
+    pub branch: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Job {
+    pub local_id: u64,
+    pub name: String,
+    pub stage_name: Option<String>,
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Artifact {
+    id: String,
+    file_type: String,
 }

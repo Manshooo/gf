@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use gf::{
     api::{Api, MergeRequest},
+    ci::{self, ChecksArgs, LogsArgs},
     git::Repo,
     merge_request::{CreatePlan, State, plan_creation, reference_id},
     project::ProjectRef,
@@ -130,6 +131,34 @@ impl GitFlicServer {
     }
 
     #[tool(
+        description = "Read the pipeline and job statuses for a GitFlic merge request's current source commit. A full GitFlic URL works across projects. Returns job URLs for mr_job_log. A null pipeline means no matching run. Use all_attempts to include earlier attempts of retried jobs.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn mr_checks(&self, Parameters(args): Parameters<ChecksArgs>) -> CallToolResult {
+        let repo = self.repo.clone();
+        Self::run_api(move |api| {
+            let value = serde_json::to_value(ci::checks(&repo, api, args)?)?;
+            Ok(CallToolResult::structured(value))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read a bounded GitFlic CI job log. Defaults to the last 40 lines. Request a 1-based FIRST:LAST range, search with grep and context, or combine both. Returns original line numbers and nextLine for a clipped range or search.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn mr_job_log(&self, Parameters(args): Parameters<LogsArgs>) -> CallToolResult {
+        let repo = self.repo.clone();
+        Self::run_api(move |api| {
+            let log = ci::logs(&repo, api, args)?;
+            Ok(CallToolResult::success(vec![ContentBlock::text(
+                serde_json::to_string(&log)?,
+            )]))
+        })
+        .await
+    }
+
+    #[tool(
         description = "Create a GitFlic merge request from the current published branch. Uses the project default branch unless base is supplied. Returns an existing open request for the same branch pair.",
         annotations(
             read_only_hint = false,
@@ -154,14 +183,23 @@ impl GitFlicServer {
         action: impl FnOnce(&Repo, &ProjectRef, &Api) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
         let repo = self.repo.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        Self::run_api(move |api| {
             let project = repo.project()?;
+            Ok(CallToolResult::structured(action(&repo, &project, api)?))
+        })
+        .await
+    }
+
+    async fn run_api(
+        action: impl FnOnce(&Api) -> Result<CallToolResult> + Send + 'static,
+    ) -> CallToolResult {
+        let result = tokio::task::spawn_blocking(move || {
             let api = Api::from_user_config()?;
-            action(&repo, &project, &api)
+            action(&api)
         })
         .await;
         match result {
-            Ok(Ok(value)) => CallToolResult::structured(value),
+            Ok(Ok(value)) => value,
             Ok(Err(error)) => tool_error(format!("{error:#}")),
             Err(_) => tool_error("The GitFlic operation was interrupted.".to_owned()),
         }
@@ -174,7 +212,7 @@ impl ServerHandler for GitFlicServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("gf-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Operate on the GitFlic Cloud project selected by the local repository's origin.",
+                "Resolve local numbers through the configured repository's origin. CI tools also accept full GitFlic Cloud URLs.",
             )
     }
 }
